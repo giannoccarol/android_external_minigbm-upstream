@@ -10,16 +10,21 @@
 #include <dlfcn.h>
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <msm_drm.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 #include "drv_helpers.h"
 #include "drv_priv.h"
+#include "external/dma-buf.h"
+#include "external/dma-heap.h"
 #include "util.h"
 
 /* Alignment values are based on SDM845 Gfx IP */
@@ -357,6 +362,44 @@ static int msm_init(struct driver *drv)
 	return 0;
 }
 
+/*
+ * The memory of the driver is write-combined, and the CPU reads it a few bytes at a time straight
+ * from the DRAM. The camera frames that the CPU is going to read, in the camera HAL or in an
+ * application, come from the system heap instead: it is cached, and its dma-buf keeps the caches in
+ * step with the devices. Frames for the video encoder have BO_USE_SW_READ_OFTEN too, but only
+ * because cros_gralloc_convert_usage() adds it: nobody reads those.
+ */
+static bool msm_use_cached_memory(const struct bo *bo)
+{
+	const uint64_t use_flags = bo->meta.use_flags;
+
+	return (use_flags & BO_USE_CAMERA_WRITE) && (use_flags & BO_USE_SW_READ_OFTEN) &&
+	       !(use_flags & BO_USE_HW_VIDEO_ENCODER);
+}
+
+static int msm_bo_create_cached(struct bo *bo)
+{
+	struct dma_heap_allocation_data args = {
+		.len = bo->meta.total_size,
+		.fd_flags = O_RDWR | O_CLOEXEC,
+	};
+	int heap, ret;
+
+	heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+	if (heap < 0)
+		return -errno;
+
+	ret = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &args) ? -errno : 0;
+	close(heap);
+	if (ret)
+		return ret;
+
+	ret = drmPrimeFDToHandle(bo->drv->fd, args.fd, &bo->handle.u32) ? -errno : 0;
+	close(args.fd);
+
+	return ret;
+}
+
 static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t height,
 				      uint32_t format, const uint64_t modifier)
 {
@@ -365,6 +408,15 @@ static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t he
 
 	bo->meta.tiling = (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) ? MSM_UBWC_TILING : 0;
 	msm_calculate_layout(bo);
+
+	if (msm_use_cached_memory(bo)) {
+		ret = msm_bo_create_cached(bo);
+		if (!ret) {
+			bo->meta.format_modifier = modifier;
+			return 0;
+		}
+		drv_loge("no cached memory for a camera buffer: %s\n", strerror(-ret));
+	}
 
 	req.flags = MSM_BO_WC | MSM_BO_SCANOUT;
 	req.size = bo->meta.total_size;
@@ -420,6 +472,20 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 	if (bo->meta.format_modifier)
 		return MAP_FAILED;
 
+	/* Through the driver even this memory would be mapped write-combined */
+	if (msm_use_cached_memory(bo)) {
+		const int fd = drv_prime_bo_export(bo, 0);
+		void *addr;
+
+		if (fd < 0)
+			return MAP_FAILED;
+
+		vma->length = bo->meta.total_size;
+		addr = mmap(0, vma->length, drv_get_prot(map_flags), MAP_SHARED, fd, 0);
+		close(fd);
+		return addr;
+	}
+
 	req.handle = bo->handle.u32;
 	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_INFO, &req);
 	if (ret) {
@@ -432,6 +498,47 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 		    req.offset);
 }
 
+static int msm_bo_sync(struct bo *bo, uint32_t map_flags, uint64_t step)
+{
+	struct dma_buf_sync args = { .flags = step };
+	int fd, ret;
+
+	if (map_flags & BO_MAP_READ)
+		args.flags |= DMA_BUF_SYNC_READ;
+	if (map_flags & BO_MAP_WRITE)
+		args.flags |= DMA_BUF_SYNC_WRITE;
+
+	fd = drv_prime_bo_export(bo, 0);
+	if (fd < 0)
+		return fd;
+
+	do {
+		ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &args) ? -errno : 0;
+	} while (ret == -EINTR || ret == -EAGAIN);
+	close(fd);
+
+	if (ret)
+		drv_loge("DMA_BUF_IOCTL_SYNC failed with %s\n", strerror(-ret));
+
+	return ret;
+}
+
+static int msm_bo_unmap(struct bo *bo, struct vma *vma)
+{
+	if (msm_use_cached_memory(bo))
+		msm_bo_sync(bo, vma->map_flags, DMA_BUF_SYNC_END);
+
+	return drv_bo_munmap(bo, vma);
+}
+
+static int msm_bo_invalidate(struct bo *bo, struct mapping *mapping)
+{
+	if (!msm_use_cached_memory(bo))
+		return 0;
+
+	return msm_bo_sync(bo, mapping->vma->map_flags, DMA_BUF_SYNC_START);
+}
+
 const struct backend backend_msm = {
 	.name = "msm",
 	.init = msm_init,
@@ -441,7 +548,8 @@ const struct backend backend_msm = {
 	.bo_import = drv_prime_bo_import,
 	.bo_export = drv_prime_bo_export,
 	.bo_map = msm_bo_map,
-	.bo_unmap = drv_bo_munmap,
+	.bo_unmap = msm_bo_unmap,
+	.bo_invalidate = msm_bo_invalidate,
 	.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,
 };
 #endif /* DRV_MSM */
